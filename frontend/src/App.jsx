@@ -658,7 +658,7 @@ export default function App() {
       {/* Top Navbar */}
       <header className="top-navbar">
         <div className="brand-logo">
-          <h1>EBIKE<span> RESERVATION</span></h1>
+          <h1><span className="brand-mark">E</span>BIKE<span> / RESERVE</span></h1>
         </div>
 
         <div className="nav-controls">
@@ -714,6 +714,7 @@ export default function App() {
         /* SCREEN 1: ONLY WEBSITE INTRODUCTION (NO BOTTOM BUTTONS, NO BOOKING PREVIEW) */
         <main className="intro-full-layout">
           <section className="intro-content-wrapper">
+            <p className="intro-eyebrow"><span>01</span> Community mobility, made simple</p>
             <h2 className="intro-heading">
               Clean, Fast and Accessible <span className="highlight-text">Electric Ride Travel</span>
             </h2>
@@ -742,6 +743,10 @@ export default function App() {
                 <h4>Affordable Community Fares</h4>
                 <p>Clear, fixed base pricing per vehicle category with guaranteed rates for every trip.</p>
               </div>
+            </div>
+
+            <div className="intro-footer-note">
+              <span className="status-dot" /> Reservations open daily <span className="note-divider">/</span> Fixed, upfront pricing
             </div>
           </section>
         </main>
