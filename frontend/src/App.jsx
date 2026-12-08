@@ -1,12 +1,12 @@
 import { useState, useEffect } from 'react'
 import './App.css'
 
-const API_BASE_URL = 'http://localhost:5000/api'
+const API_BASE_URL = '/api'
 
 // Minimum date helper (prevent booking past dates)
 const TODAY = new Date().toISOString().split('T')[0]
 
-// ── AUTHENTIC PHILIPPINE E-BIKE / E-TRIKE VECTOR ILLUSTRATIONS ──────────────
+//  AUTHENTIC PHILIPPINE E-BIKE / E-TRIKE VECTOR ILLUSTRATIONS 
 function PhilippineVehicleGraphic({ id }) {
   if (id === 'ebike-2') {
     // Heavy-Duty 6-Seater Philippine E-Trike (Express Max)
@@ -228,21 +228,8 @@ const VEHICLES = [
   }
 ]
 
-// ── LOCAL STORAGE HELPERS ────────────────────────────────────────────────────
-const LOCAL_USERS_KEY = 'ebikego_users'
+//  LOCAL STORAGE HELPERS 
 const LOCAL_BOOKINGS_KEY = 'ebikego_bookings'
-
-function getLocalUsers() {
-  try {
-    return JSON.parse(localStorage.getItem(LOCAL_USERS_KEY) || '[]')
-  } catch {
-    return []
-  }
-}
-
-function saveLocalUsers(users) {
-  localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(users))
-}
 
 function getLocalBookings() {
   try {
@@ -256,40 +243,99 @@ function saveLocalBookings(bookings) {
   localStorage.setItem(LOCAL_BOOKINGS_KEY, JSON.stringify(bookings))
 }
 
-function localRegister({ name, email, password }) {
-  const users = getLocalUsers()
-  if (users.find((u) => u.email.toLowerCase() === email.toLowerCase())) {
-    throw new Error('An account with this email already exists.')
-  }
-  const newUser = {
-    id: `local-${Date.now()}`,
-    name: name.trim(),
-    email: email.trim().toLowerCase(),
-    password
-  }
-  saveLocalUsers([...users, newUser])
-  return { id: newUser.id, name: newUser.name, email: newUser.email }
+function apiHeaders(token) {
+  return token ? { Authorization: `Bearer ${token}` } : {}
 }
 
-function localLogin({ email, password }) {
-  const users = getLocalUsers()
-  const user = users.find(
-    (u) => u.email.toLowerCase() === email.toLowerCase() && u.password === password
-  )
-  if (!user) throw new Error('Invalid email or password.')
-  return { id: user.id, name: user.name, email: user.email }
+function normalizeBooking(booking) {
+  return {
+    ...booking,
+    bookingId: booking.bookingId || booking.id,
+    vehicleName: booking.vehicleName || booking.vehicle_name,
+    pickup: booking.pickup || booking.pickup_location,
+    date: booking.date || booking.start_datetime?.slice(0, 10),
+    time: booking.time || booking.start_datetime?.slice(11, 16),
+    status: String(booking.status || 'pending').toLowerCase(),
+    paymentStatus: String(booking.paymentStatus || booking.payment_status || 'pending').toLowerCase(),
+    totalPrice: Number(booking.totalPrice ?? booking.total_price ?? booking.fare ?? 0)
+  }
 }
-// ─────────────────────────────────────────────────────────────────────────────
+// 
+
+function AdminReports({ token }) {
+  const [report, setReport] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    fetch(`${API_BASE_URL}/admin/reports`, { headers: apiHeaders(token) })
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(data.error || 'Could not load reports.')
+        setReport(data)
+      })
+      .catch((loadError) => setError(loadError.message))
+  }, [token])
+  if (error) return <div className="booking-error-alert">{error}</div>
+  if (!report) return <section className="admin-panel report-panel"><div className="report-loading">Loading performance reports</div></section>
+  return <section id="admin-overview" className="admin-panel report-panel"><div className="panel-title-bar"><div><span className="section-eyebrow">Performance</span><h3>Reports & Revenue</h3></div><span className="panel-helper">Based on recorded reservations and payments</span></div><div className="report-metrics"><div><span>Paid revenue</span><strong>PHP {report.summary.paidRevenue.toFixed(2)}</strong></div><div><span>Completed rides</span><strong>{report.summary.completedRides}</strong></div><div><span>Cancelled rides</span><strong>{report.summary.cancelledRides}</strong></div><div><span>Unpaid payments</span><strong>{report.summary.pendingPayments}</strong></div></div><div className="vehicle-report"><div className="vehicle-report-heading"><strong>Vehicle performance</strong><span>Bookings / paid revenue</span></div>{report.vehicles.length ? report.vehicles.map((vehicle) => <div className="vehicle-report-row" key={vehicle.vehicleName}><span>{vehicle.vehicleName}</span><div className="report-bar"><i style={{ width: `${report.summary.totalReservations ? Math.max(4, (vehicle.bookings / report.summary.totalReservations) * 100) : 0}%` }} /></div><strong>{vehicle.bookings}  PHP {vehicle.paidRevenue.toFixed(2)}</strong></div>) : <div className="report-loading">No vehicle activity yet.</div>}</div></section>
+}
+
+function AdminDashboard({ token, onToast }) {
+  const [reservations, setReservations] = useState([])
+  const [vehicles, setVehicles] = useState([])
+  const [editing, setEditing] = useState(null)
+  const [form, setForm] = useState({ name: '', type: '', rate: '', status: 'available' })
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const load = async () => {
+    setLoading(true); setError('')
+    try {
+      const headers = apiHeaders(token)
+      const [reservationResponse, vehicleResponse] = await Promise.all([fetch(`${API_BASE_URL}/admin/reservations`, { headers }), fetch(`${API_BASE_URL}/vehicles`, { headers })])
+      const reservationData = await reservationResponse.json().catch(() => [])
+      const vehicleData = await vehicleResponse.json().catch(() => [])
+      if (!reservationResponse.ok) throw new Error(reservationData.error || 'Could not load admin data.')
+      setReservations(reservationData.map(normalizeBooking)); setVehicles(vehicleData)
+    } catch (loadError) { setError(loadError.message) } finally { setLoading(false) }
+  }
+  // The dashboard must refresh whenever the authenticated token changes.
+  // eslint-disable-next-line react-hooks/set-state-in-effect, react-hooks/exhaustive-deps
+  useEffect(() => { load() }, [token])
+  const removeCancelled = async (id) => {
+    if (!window.confirm('Remove this cancelled reservation and its receipt? This cannot be undone.')) return
+    const response = await fetch(API_BASE_URL + '/admin/reservations/' + id, { method: 'DELETE', headers: apiHeaders(token) })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) return onToast('error', data.error || 'Could not remove reservation.')
+    setReservations((items) => items.filter((item) => item.id !== id))
+    onToast('success', 'Cancelled reservation and receipt removed.')
+  }
+  const updateStatus = async (id, status) => {
+    const response = await fetch(`${API_BASE_URL}/admin/reservations/${id}/status`, { method: 'PATCH', headers: { ...apiHeaders(token), 'Content-Type': 'application/json' }, body: JSON.stringify({ status }) })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) return onToast('error', data.error || 'Could not update reservation.')
+    setReservations((items) => items.map((item) => item.id === id ? { ...item, status } : item)); onToast('success', 'Reservation status updated.')
+  }
+  const updatePaymentStatus = async (id, paymentStatus) => {
+    const response = await fetch(`${API_BASE_URL}/admin/payments/${id}/status`, { method: 'PATCH', headers: { ...apiHeaders(token), 'Content-Type': 'application/json' }, body: JSON.stringify({ paymentStatus }) })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) return onToast('error', data.error || 'Could not update payment status.')
+    setReservations((items) => items.map((item) => item.id === id ? { ...item, paymentStatus } : item)); onToast('success', 'Payment status updated.')
+  }
+  const saveVehicle = async (event) => {
+    event.preventDefault()
+    const path = editing ? `/admin/vehicles/${editing.id}` : '/admin/vehicles'
+    const response = await fetch(`${API_BASE_URL}${path}`, { method: editing ? 'PUT' : 'POST', headers: { ...apiHeaders(token), 'Content-Type': 'application/json' }, body: JSON.stringify({ name: form.name, type: form.type, rate: Number(form.rate), status: form.status }) })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) return onToast('error', data.error || 'Could not save vehicle.')
+    setEditing(null); setForm({ name: '', type: '', rate: '', status: 'available' }); await load(); onToast('success', editing ? 'Vehicle updated.' : 'Vehicle created.')
+  }
+  const counts = reservations.reduce((summary, item) => ({ ...summary, [item.status]: (summary[item.status] || 0) + 1 }), {})
+  if (loading) return <main className="admin-layout"><div className="state-card">Loading administration data</div></main>
+  return <main className="admin-layout"><AdminReports token={token} /><section className="admin-hero"><div><span className="admin-kicker">Operations center</span><h2>Keep every ride moving.</h2><p>Review reservations, monitor the fleet, and keep availability accurate for customers.</p></div><nav className="admin-section-nav" aria-label="Admin sections"><a href="#admin-overview">Overview</a><a href="#admin-reservations">Reservations</a><a href="#admin-fleet">Fleet</a><a href="#admin-settings">Settings</a></nav><button type="button" className="admin-refresh-button" onClick={load}> Refresh data</button></section><section id="admin-settings" className="admin-settings-panel"><div className="settings-heading"><div><span className="section-eyebrow">Workspace settings</span><h3>Admin controls</h3></div><span className="settings-caption">System status at a glance</span></div><div className="settings-grid"><div className="settings-card"><span className="settings-card-icon">DB</span><div><strong>Live database</strong><p>MySQL connection is active and serving real records.</p></div><span className="settings-state online">Online</span></div><div className="settings-card"><span className="settings-card-icon">PAY</span><div><strong>Payment review</strong><p>Admins manually verify payment status before completion.</p></div><span className="settings-state review">Manual</span></div><div className="settings-card"><span className="settings-card-icon">OPS</span><div><strong>Fleet operations</strong><p>Vehicle availability is controlled from the Fleet section.</p></div><a className="settings-link" href="#admin-fleet">Manage fleet</a></div></div></section><section className="admin-stats"><div className="admin-stat-card"><span className="admin-stat-icon"></span><div><strong>{reservations.length}</strong><span>Total reservations</span></div></div><div className="admin-stat-card accent"><span className="admin-stat-icon">!</span><div><strong>{counts.pending || 0}</strong><span>Needs review</span></div></div><div className="admin-stat-card success"><span className="admin-stat-icon"></span><div><strong>{counts.confirmed || 0}</strong><span>Confirmed rides</span></div></div><div className="admin-stat-card purple"><span className="admin-stat-icon"></span><div><strong>{reservations.filter((item) => item.paymentStatus === 'paid').length}</strong><span>Paid reservations</span></div></div></section><section id="admin-reservations" className="admin-panel"><div className="panel-title-bar"><div><span className="section-eyebrow">Live queue</span><h3>Reservation & Payment Management</h3></div><span className="panel-helper">Update ride and payment status as work progresses</span></div>{error && <div className="booking-error-alert">{error}</div>}{!reservations.length ? <div className="state-card">No reservations yet.</div> : <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>Customer</th><th>Vehicle</th><th>Schedule</th><th>Route</th><th>Ride status</th><th>Payment</th><th>Actions</th></tr></thead><tbody>{reservations.map((item) => <tr key={item.id}><td><strong>{item.fullname}</strong><small>{item.email}</small></td><td>{item.vehicleName}</td><td>{item.start_datetime?.replace('T', ' ')}</td><td>{item.pickup_location} <span className="route-arrow"></span> {item.destination}</td><td><div className="admin-status-control"><span className={`admin-status-chip ${item.status}`}>{item.status}</span><select aria-label={`Status for reservation ${item.id}`} value={item.status} onChange={(event) => updateStatus(item.id, event.target.value)}>{['pending', 'confirmed', 'completed', 'cancelled'].map((status) => <option key={status}>{status}</option>)}</select></div></td><td><div className="admin-status-control"><span className={`admin-status-chip payment-${item.paymentStatus}`}>{item.paymentStatus}</span><select aria-label={`Payment for reservation ${item.id}`} value={item.paymentStatus} onChange={(event) => updatePaymentStatus(item.id, event.target.value)}>{['pending', 'paid', 'failed'].map((status) => <option key={status}>{status}</option>)}</select></div></td><td>{item.status === 'cancelled' ? <button type="button" className="btn-remove-receipt" onClick={() => removeCancelled(item.id)}>Remove receipt</button> : <span className="admin-action-muted">Available after cancellation</span>}</td></tr>)}</tbody></table></div>}</section><section id="admin-fleet" className="admin-panel"><div className="panel-title-bar"><div><span className="section-eyebrow">Fleet control</span><h3>Vehicle Management</h3></div><button type="button" className="admin-add-button" onClick={() => { setEditing(null); setForm({ name: '', type: '', rate: '', status: 'available' }) }}> Add vehicle</button></div><div className="admin-panel-note">Keep names, rates, and availability current so customers see reliable booking options.</div><form className="admin-vehicle-form" onSubmit={saveVehicle}><input aria-label="Vehicle name" placeholder="Vehicle name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required /><input aria-label="Vehicle type" placeholder="Vehicle type" value={form.type} onChange={(event) => setForm({ ...form, type: event.target.value })} required /><input aria-label="Hourly rate" type="number" min="1" placeholder="PHP/hour" value={form.rate} onChange={(event) => setForm({ ...form, rate: event.target.value })} required /><select aria-label="Vehicle status" value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })}>{['available', 'rented', 'maintenance'].map((status) => <option key={status}>{status}</option>)}</select><button className="btn-nav-signup" type="submit">{editing ? 'Save changes' : 'Create vehicle'}</button>{editing && <button type="button" className="btn-nav-signin" onClick={() => setEditing(null)}>Cancel</button>}</form><div className="admin-vehicle-list">{vehicles.map((vehicle) => <div className="admin-vehicle-row" key={vehicle.id}><span className="vehicle-status-dot" data-status={vehicle.status}></span><span><strong>{vehicle.vehicle_name}</strong><small>{vehicle.vehicle_type}  PHP {vehicle.price_per_hour}/hour</small></span><span className={`admin-status-chip ${vehicle.status}`}>{vehicle.status}</span><button type="button" className="btn-text-action" onClick={() => { setEditing(vehicle); setForm({ name: vehicle.vehicle_name, type: vehicle.vehicle_type, rate: vehicle.price_per_hour, status: vehicle.status }) }}>Edit</button></div>)}</div></section></main>
+}
 
 export default function App() {
   // Authentication State
-  const [currentUser, setCurrentUser] = useState(() => {
-    try {
-      return JSON.parse(sessionStorage.getItem('ebikego_session') || 'null')
-    } catch {
-      return null
-    }
-  })
+  const [currentUser, setCurrentUser] = useState(null)
 
   // Vehicle Selection State
   const [vehicles, setVehicles] = useState([])
@@ -347,24 +393,13 @@ export default function App() {
   const [portalTab, setPortalTab] = useState('book')
 
   // User's Bookings List (tracked with live status)
-  const [userBookings, setUserBookings] = useState(() => {
-    try {
-      const session = JSON.parse(sessionStorage.getItem('ebikego_session') || 'null')
-      if (!session) return []
-      const allLocal = getLocalBookings()
-      return allLocal.filter(
-        (b) => b.userId === session.id || b.userName === session.name
-      )
-    } catch {
-      return []
-    }
-  })
+  const [userBookings, setUserBookings] = useState([])
 
   // Booking Form State
   const [bookingFields, setBookingFields] = useState({
     pickup: '',
     destination: '',
-    date: TODAY,
+    date: '',
     time: '08:00',
     passengers: 1,
     durationHours: 1
@@ -381,15 +416,6 @@ export default function App() {
     setTimeout(() => setToast(null), 3500)
   }
 
-  // Persist auth session
-  useEffect(() => {
-    if (currentUser) {
-      sessionStorage.setItem('ebikego_session', JSON.stringify(currentUser))
-    } else {
-      sessionStorage.removeItem('ebikego_session')
-    }
-  }, [currentUser])
-
   // Fetch updated bookings from backend when currentUser changes
   useEffect(() => {
     if (!currentUser) return
@@ -399,15 +425,14 @@ export default function App() {
       try {
         const controller = new AbortController()
         const timeout = setTimeout(() => controller.abort(), 3000)
-        const res = await fetch(`${API_BASE_URL}/reservations/user/${currentUser.id}`, {
+        const res = await fetch(`${API_BASE_URL}/reservations/user`, {
+          headers: apiHeaders(currentUser.token),
           signal: controller.signal
         })
         clearTimeout(timeout)
         if (res.ok) {
           const data = await res.json()
-          if (isMounted && Array.isArray(data) && data.length > 0) {
-            setUserBookings(data)
-          }
+          if (isMounted && Array.isArray(data)) setUserBookings(data.map(normalizeBooking))
         }
       } catch {
         // Backend offline; local bookings remain active
@@ -448,6 +473,7 @@ export default function App() {
 
     setAuthLoading(true)
     let user
+    let authData
 
     try {
       const controller = new AbortController()
@@ -466,9 +492,9 @@ export default function App() {
       })
       clearTimeout(timeout)
 
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.error || 'Authentication failed.')
-      user = data.user
+      authData = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(authData.error || 'Authentication failed.')
+      user = authData.user
     } catch (backendErr) {
       const isNetwork =
         backendErr.name === 'AbortError' ||
@@ -476,39 +502,16 @@ export default function App() {
         backendErr.message.toLowerCase().includes('fetch') ||
         backendErr.message.toLowerCase().includes('network')
 
-      if (isNetwork) {
-        try {
-          if (authModal === 'register') {
-            user = localRegister({
-              name: authFields.name.trim(),
-              email: authFields.email.trim(),
-              password: authFields.password
-            })
-          } else {
-            user = localLogin({
-              email: authFields.email.trim(),
-              password: authFields.password
-            })
-          }
-        } catch (localErr) {
-          setAuthError(localErr.message)
-          setAuthLoading(false)
-          return
-        }
-      } else {
-        setAuthError(backendErr.message)
-        setAuthLoading(false)
-        return
-      }
+      setAuthError(isNetwork ? 'The reservation server is unavailable. Please try again.' : backendErr.message)
+      setAuthLoading(false)
+      return
     }
 
+    user = { ...user, token: authData.token }
     setCurrentUser(user)
     closeAuth()
     setPortalTab('book')
-    const myLocal = getLocalBookings().filter(
-      (b) => b.userId === user.id || b.userName === user.name
-    )
-    setUserBookings(myLocal)
+    setUserBookings([])
     showToast(
       'success',
       authModal === 'register'
@@ -564,25 +567,25 @@ export default function App() {
       passengers: bookingFields.passengers,
       durationHours: Number(bookingFields.durationHours),
       fare,
-      userId: currentUser.id,
       userName: currentUser.name
     }
 
     let bookingId
+    let reservationData
 
     try {
       const res = await fetch(`${API_BASE_URL}/reservations`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...apiHeaders(currentUser.token), 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       })
 
-      const data = await res.json().catch(() => ({}))
+      reservationData = await res.json().catch(() => ({}))
       if (!res.ok) {
-        throw new Error(data.error || `Server responded with ${res.status}`)
+        throw new Error(reservationData.error || `Server responded with ${res.status}`)
       }
 
-      bookingId = data.bookingId || data.id
+      bookingId = reservationData.bookingId || reservationData.id
     } catch (error) {
       setBookingError(error.message || 'Reservation failed. Please try again.')
       setBookingLoading(false)
@@ -594,7 +597,9 @@ export default function App() {
       id: bookingId,
       bookingId,
       vehicle: selectedVehicle,
-      status: 'Confirmed',
+      status: reservationData.reservation?.status || 'pending',
+      paymentStatus: reservationData.reservation?.paymentStatus || 'pending',
+      totalPrice: reservationData.reservation?.totalPrice || fare,
       createdAt: new Date().toISOString()
     }
 
@@ -611,7 +616,7 @@ export default function App() {
     setBookingFields({
       pickup: '',
       destination: '',
-      date: TODAY,
+      date: '',
       time: '08:00',
       passengers: 1,
       durationHours: 1
@@ -638,7 +643,8 @@ export default function App() {
 
     // 3. Notify backend if reachable
     try {
-      await fetch(`${API_BASE_URL}/reservations/${bookingId}`, { method: 'DELETE' })
+      const response = await fetch(`${API_BASE_URL}/reservations/${bookingId}`, { method: 'DELETE', headers: apiHeaders(currentUser.token) })
+      if (!response.ok) throw new Error('Could not cancel reservation on the server.')
     } catch {
       // Offline fallback
     }
@@ -679,6 +685,15 @@ export default function App() {
                 >
                   My Booked E-Bikes ({userBookings.length})
                 </button>
+                {currentUser.role === 'admin' && (
+                  <button
+                    type="button"
+                    className={`btn-nav-tab ${portalTab === 'admin' ? 'active-nav-tab' : ''}`}
+                    onClick={() => setPortalTab('admin')}
+                  >
+                    Admin
+                  </button>
+                )}
               </div>
 
               <div className="user-profile-pill">
@@ -709,12 +724,12 @@ export default function App() {
         </div>
       </header>
 
-      {/* ── CONDITIONAL VIEW ── */}
+      {/*  CONDITIONAL VIEW  */}
       {!currentUser ? (
         /* SCREEN 1: ONLY WEBSITE INTRODUCTION (NO BOTTOM BUTTONS, NO BOOKING PREVIEW) */
         <main className="intro-full-layout">
           <section className="intro-content-wrapper">
-            <p className="intro-eyebrow"><span>01</span> Community mobility, made simple</p>
+            <p className="intro-eyebrow">Community mobility, made simple</p>
             <h2 className="intro-heading">
               Clean, Fast and Accessible <span className="highlight-text">Electric Ride Travel</span>
             </h2>
@@ -753,7 +768,9 @@ export default function App() {
       ) : (
         /* SCREEN 2: AUTHENTICATED PORTAL (BOOK RIDE VIEW OR MY BOOKINGS STATUS VIEW) */
         <main className="portal-main-layout">
-          {portalTab === 'book' ? (
+          {portalTab === 'admin' && currentUser.role === 'admin' ? (
+            <AdminDashboard token={currentUser.token} onToast={showToast} />
+          ) : portalTab === 'book' ? (
             /* VIEW A: BOOK A VEHICLE */
             <>
               {/* Left Column: Vehicle Selection with Philippine E-Bike Visuals */}
@@ -972,6 +989,8 @@ export default function App() {
                     </div>
                   )}
 
+                  <div className="booking-submit-zone">
+                  <div className="booking-submit-note"><span>Ready to reserve?</span><small>Review your route and estimated fare before confirming.</small></div>
                   <button
                     type="submit"
                     className="btn-confirm-ride"
@@ -979,6 +998,7 @@ export default function App() {
                   >
                     {bookingLoading ? 'Submitting Reservation...' : 'Confirm Reservation'}
                   </button>
+                  </div>
                 </form>
               </section>
             </>
@@ -1107,7 +1127,7 @@ export default function App() {
         </main>
       )}
 
-      {/* ── AUTH MODAL: ONLY SHOWN WHEN CLICKING SIGN IN OR CREATE ACCOUNT AT TOP RIGHT ── */}
+      {/*  AUTH MODAL: ONLY SHOWN WHEN CLICKING SIGN IN OR CREATE ACCOUNT AT TOP RIGHT  */}
       {authModal && (
         <div className="modal-overlay" onClick={closeAuth}>
           <div className="auth-dialog" onClick={(e) => e.stopPropagation()}>
@@ -1230,7 +1250,7 @@ export default function App() {
         </div>
       )}
 
-      {/* ── RECEIPT CONFIRMATION MODAL ── */}
+      {/*  RECEIPT CONFIRMATION MODAL  */}
       {confirmedBooking && (
         <div className="modal-overlay" onClick={() => setConfirmedBooking(null)}>
           <div className="receipt-modal-box" onClick={(e) => e.stopPropagation()}>
@@ -1248,6 +1268,10 @@ export default function App() {
               <div className="receipt-item-row">
                 <span className="lbl">Status:</span>
                 <strong className="val-status">{confirmedBooking.status || 'Confirmed'}</strong>
+              </div>
+              <div className="receipt-item-row">
+                <span className="lbl">Payment:</span>
+                <strong className={`receipt-payment ${confirmedBooking.paymentStatus || 'pending'}`}>{confirmedBooking.paymentStatus || 'pending'}</strong>
               </div>
               <div className="receipt-item-row">
                 <span className="lbl">Passenger:</span>
@@ -1279,7 +1303,7 @@ export default function App() {
               <div className="receipt-item-divider" />
               <div className="receipt-item-row fare-summary-row">
                 <span className="lbl">Total Fare:</span>
-                <strong className="fare-total-val">PHP {confirmedBooking.fare}</strong>
+                <strong className="fare-total-val">PHP {Number(confirmedBooking.totalPrice ?? confirmedBooking.fare ?? 0).toFixed(2)}</strong>
               </div>
             </div>
 
@@ -1296,3 +1320,13 @@ export default function App() {
     </div>
   )
 }
+
+
+
+
+
+
+
+
+
+
