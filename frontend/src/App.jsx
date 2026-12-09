@@ -54,6 +54,44 @@ function formatDate(value) {
   });
 }
 
+function PasswordField({ value, onChange, minLength, placeholder, required = true }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="password-field">
+      <input
+        type={visible ? "text" : "password"}
+        minLength={minLength}
+        value={value}
+        onChange={onChange}
+        placeholder={placeholder}
+        required={required}
+      />
+      <button
+        type="button"
+        className="password-toggle"
+        onClick={() => setVisible(!visible)}
+        aria-label={visible ? "Hide password" : "Show password"}
+        title={visible ? "Hide password" : "Show password"}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true" className="password-eye-icon">
+          {visible ? (
+            <>
+              <path d="M3 3l18 18" />
+              <path d="M10.6 10.7a2 2 0 0 0 2.7 2.7" />
+              <path d="M9.9 5.2A11.5 11.5 0 0 1 12 5c5 0 8.7 4.2 9.8 7a11.8 11.8 0 0 1-3.1 4.4M6.2 6.2C3.9 7.7 2.6 10 2.2 12c1.1 2.8 4.8 7 9.8 7 1.1 0 2.2-.2 3.1-.6" />
+            </>
+          ) : (
+            <>
+              <path d="M2.2 12C3.3 9.2 7 5 12 5s8.7 4.2 9.8 7c-1.1 2.8-4.8 7-9.8 7S3.3 14.8 2.2 12Z" />
+              <circle cx="12" cy="12" r="2.5" />
+            </>
+          )}
+        </svg>
+      </button>
+    </div>
+  );
+}
+
 function AuthPanel({ mode, onModeChange, onSuccess, onClose }) {
   const [role, setRole] = useState("customer");
   const [fields, setFields] = useState({
@@ -157,13 +195,11 @@ function AuthPanel({ mode, onModeChange, onSuccess, onClose }) {
             placeholder="Email address"
             required
           />
-          <input
-            type="password"
-            minLength="8"
+          <PasswordField
+            minLength={isRegister ? 8 : undefined}
             value={fields.password}
             onChange={(e) => setFields({ ...fields, password: e.target.value })}
-            placeholder="Password (8+ characters)"
-            required
+            placeholder={isRegister ? "Password (8+ characters)" : "Password"}
           />
           {error && <div className="form-error">{error}</div>}
           <button className="primary-button" disabled={loading}>
@@ -447,7 +483,7 @@ function CustomerDashboard({ user, toast }) {
   const [booking, setBooking] = useState({
     pickup: "",
     destination: "",
-    date: TODAY,
+    date: "",
     time: "08:00",
     passengers: 1,
     durationHours: 1,
@@ -522,7 +558,7 @@ function CustomerDashboard({ user, toast }) {
       setBooking({
         pickup: "",
         destination: "",
-        date: TODAY,
+        date: "",
         time: "08:00",
         passengers: 1,
         durationHours: 1,
@@ -1481,13 +1517,11 @@ function AdminDrivers({ drivers, vehicles, onUpdate, onAssignBike, onCreate }) {
           onChange={(e) => setForm({ ...form, email: e.target.value })}
           required
         />
-        <input
-          type="password"
+        <PasswordField
           minLength="8"
           placeholder="Temporary password"
           value={form.password}
           onChange={(e) => setForm({ ...form, password: e.target.value })}
-          required
         />
         <input
           placeholder="Phone"
