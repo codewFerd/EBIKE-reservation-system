@@ -1,8 +1,29 @@
+# Dependencies
 node_modules/
-dist/
+**/node_modules/
+
+# Environment files and secrets
 .env
 **/.env
+.env.*
+**/.env.*
+!.env.example
+!**/.env.example
+
+# Generated output and coverage
+dist/
+**/dist/
+dist-ssr/
+coverage/
+
+# Logs and temporary files
 *.log
 *.tmp
 *.temp
 backend/.phpunit.result.cache
+
+# Local editor files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
