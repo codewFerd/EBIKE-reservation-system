@@ -7,11 +7,17 @@ const db = require('./db')
 const app = express()
 const PORT = Number(process.env.PORT || 5000)
 const TOKEN_SECRET = process.env.AUTH_SECRET || 'change-this-development-secret'
+const APP_ORIGIN = process.env.APP_ORIGIN || 'http://localhost:5174'
 const TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7
-const VALID_STATUSES = new Set(['pending', 'confirmed', 'completed', 'cancelled'])
+const RIDE_STATUSES = new Set(['requested', 'accepted', 'arriving', 'in_progress', 'completed', 'cancelled', 'rejected'])
+const DRIVER_AVAILABILITY = new Set(['available', 'busy', 'offline', 'pending_approval', 'suspended'])
 
-app.use(cors({ origin: true }))
+app.use(cors({ origin: APP_ORIGIN }))
 app.use(express.json({ limit: '100kb' }))
+app.use((error, _req, res, next) => {
+  if (error instanceof SyntaxError && error.status === 400) return res.status(400).json({ error: 'Invalid JSON request body.' })
+  return next(error)
+})
 
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url')
 const sign = (value) => crypto.createHmac('sha256', TOKEN_SECRET).update(value).digest('base64url')
@@ -40,7 +46,12 @@ function adminRequired(req, res, next) {
   if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' })
   next()
 }
+function driverRequired(req, res, next) {
+  if (req.user?.role !== 'driver') return res.status(403).json({ error: 'Driver access required.' })
+  next()
+}
 function cleanString(value, max = 255) { return String(value ?? '').trim().slice(0, max) }
+function integer(value) { const parsed = Number(value); return Number.isInteger(parsed) ? parsed : null }
 function parseDateTime(date, time) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) return null
   const value = new Date(`${date}T${time}:00`)
@@ -51,156 +62,125 @@ function sqlDateTime(value) {
   return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`
 }
 function publicUser(row) { return { id: Number(row.id), name: row.fullname, email: row.email, role: row.role } }
+function normalizeDriver(row) {
+  return {
+    id: Number(row.driver_id ?? row.id), userId: Number(row.user_id), name: row.fullname || row.name,
+    email: row.email, phone: row.phone || '', licenseNumber: row.license_number || '',
+    verificationStatus: row.verification_status, availabilityStatus: row.availability_status,
+    isOnline: Boolean(row.is_online), profileBio: row.profile_bio || '', ratingAvg: Number(row.rating_avg || 0),
+    totalRides: Number(row.total_rides || 0), vehicle: row.vehicle_id ? { id: Number(row.vehicle_id), name: row.vehicle_name, type: row.vehicle_type, rate: Number(row.price_per_hour), status: row.vehicle_status } : null
+  }
+}
+const rideQuery = `SELECT r.*, v.vehicle_name, v.vehicle_type, v.price_per_hour, u.fullname, u.email,
+  d.id AS driver_id, d.phone AS driver_phone, d.license_number, d.verification_status,
+  d.availability_status, d.is_online, d.rating_avg, d.total_rides, du.fullname AS driver_name,
+  p.amount AS payment_amount, p.payment_method, p.payment_status, p.payment_date,
+  rr.rating, rr.feedback AS rating_feedback
+  FROM reservations r JOIN vehicles v ON v.id = r.vehicle_id JOIN users u ON u.id = r.user_id
+  LEFT JOIN drivers d ON d.id = r.driver_id LEFT JOIN users du ON du.id = d.user_id
+  LEFT JOIN payments p ON p.reservation_id = r.id LEFT JOIN ride_ratings rr ON rr.reservation_id = r.id`
 
-app.get('/', (_req, res) => res.send('EBIKE Reservation System Backend is running!'))
-app.get('/api/health', async (_req, res) => {
-  try { await db.promise().query('SELECT 1'); res.json({ status: 'success', message: 'Backend and MySQL are connected!' }) }
-  catch { res.status(503).json({ status: 'error', message: 'MySQL connection failed' }) }
-})
-app.get('/api/vehicles', async (_req, res) => {
-  try { const [rows] = await db.promise().query('SELECT * FROM vehicles ORDER BY id'); res.json(rows) }
-  catch (error) { console.error(error); res.status(500).json({ error: 'Failed to retrieve vehicles.' }) }
-})
+async function driverForUser(userId, connection = db.promise()) {
+  const [rows] = await connection.execute(`SELECT d.*, u.fullname, u.email, v.id AS vehicle_id, v.vehicle_name, v.vehicle_type, v.price_per_hour, v.status AS vehicle_status FROM drivers d JOIN users u ON u.id = d.user_id LEFT JOIN vehicles v ON v.driver_id = d.id WHERE d.user_id = ?`, [userId])
+  return rows[0] || null
+}
+async function lockDriver(connection, driverId) {
+  const [rows] = await connection.execute(`SELECT d.*, u.fullname, u.email, v.id AS vehicle_id FROM drivers d JOIN users u ON u.id = d.user_id LEFT JOIN vehicles v ON v.driver_id = d.id WHERE d.id = ? FOR UPDATE`, [driverId])
+  return rows[0] || null
+}
+async function hasDriverConflict(connection, driverId, startSql, endSql, excludeId = 0) {
+  const [rows] = await connection.execute(`SELECT id FROM reservations WHERE driver_id = ? AND id <> ? AND status IN ('requested','accepted','arriving','in_progress') AND start_datetime < ? AND end_datetime > ? LIMIT 1`, [driverId, excludeId, endSql, startSql])
+  return rows.length > 0
+}
+async function releaseDriver(connection, driverId) {
+  if (!driverId) return
+  const driver = await lockDriver(connection, driverId)
+  if (!driver) return
+  const next = driver.is_online && driver.verification_status === 'approved' ? 'available' : 'offline'
+  await connection.execute('UPDATE drivers SET availability_status = ? WHERE id = ?', [next, driverId])
+}
+function reservationPayload(row) {
+  return { ...row, id: Number(row.id), user_id: Number(row.user_id), vehicle_id: Number(row.vehicle_id), driver_id: row.driver_id ? Number(row.driver_id) : null, total_price: Number(row.total_price), payment_amount: Number(row.payment_amount || 0), driver: row.driver_id ? { id: Number(row.driver_id), name: row.driver_name, phone: row.driver_phone, ratingAvg: Number(row.rating_avg || 0), verificationStatus: row.verification_status } : null, vehicle: { id: Number(row.vehicle_id), name: row.vehicle_name, type: row.vehicle_type, rate: Number(row.price_per_hour) }, rating: row.rating ? { rating: Number(row.rating), feedback: row.rating_feedback || '' } : null }
+}
+
+app.get('/', (_req, res) => res.send('EBIKE Ride-Hailing Backend is running!'))
+app.get('/api/health', async (_req, res) => { try { await db.promise().query('SELECT 1'); res.json({ status: 'success', message: 'Backend and MySQL are connected!' }) } catch { res.status(503).json({ status: 'error', message: 'MySQL connection failed' }) } })
 
 app.post('/api/auth/register', async (req, res) => {
-  const name = cleanString(req.body.name, 100)
-  const email = cleanString(req.body.email, 100).toLowerCase()
-  const password = String(req.body.password || '')
+  const name = cleanString(req.body.name, 100); const email = cleanString(req.body.email, 100).toLowerCase(); const password = String(req.body.password || '')
   if (name.length < 2 || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8) return res.status(400).json({ error: 'Enter a valid name, email, and password of at least 8 characters.' })
   try {
-    const [existing] = await db.promise().execute('SELECT id FROM users WHERE email = ?', [email])
-    if (existing.length) return res.status(409).json({ error: 'An account with this email already exists.' })
-    const hash = await bcrypt.hash(password, 12)
-    const [result] = await db.promise().execute("INSERT INTO users (fullname, email, password, role) VALUES (?, ?, ?, 'customer')", [name, email, hash])
-    const user = { id: result.insertId, name, email, role: 'customer' }
-    res.status(201).json({ message: 'Account created successfully', user, token: createToken(user) })
+    const [existing] = await db.promise().execute('SELECT id FROM users WHERE email = ?', [email]); if (existing.length) return res.status(409).json({ error: 'An account with this email already exists.' })
+    const [result] = await db.promise().execute("INSERT INTO users (fullname, email, password, role) VALUES (?, ?, ?, 'customer')", [name, email, await bcrypt.hash(password, 12)])
+    const user = { id: result.insertId, name, email, role: 'customer' }; res.status(201).json({ message: 'Account created successfully', user, token: createToken(user) })
   } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to create account.' }) }
 })
+app.post('/api/auth/driver/register', async (req, res) => {
+  const name = cleanString(req.body.name, 100); const email = cleanString(req.body.email, 100).toLowerCase(); const password = String(req.body.password || '')
+  const phone = cleanString(req.body.phone, 30); const licenseNumber = cleanString(req.body.licenseNumber, 100)
+  if (name.length < 2 || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8 || !phone || !licenseNumber) return res.status(400).json({ error: 'Name, email, password, phone, and license number are required.' })
+  const connection = await db.promise().getConnection()
+  try {
+    await connection.beginTransaction(); const [existing] = await connection.execute('SELECT id FROM users WHERE email = ?', [email]); if (existing.length) { await connection.rollback(); return res.status(409).json({ error: 'An account with this email already exists.' }) }
+    const [userResult] = await connection.execute("INSERT INTO users (fullname, email, password, role) VALUES (?, ?, ?, 'driver')", [name, email, await bcrypt.hash(password, 12)])
+    const [driverResult] = await connection.execute("INSERT INTO drivers (user_id, phone, license_number, verification_status, availability_status) VALUES (?, ?, ?, 'pending', 'pending_approval')", [userResult.insertId, phone, licenseNumber])
+    await connection.commit(); const user = { id: userResult.insertId, name, email, role: 'driver' }; res.status(201).json({ message: 'Driver registration submitted for approval.', user: { ...user, driverId: driverResult.insertId, verificationStatus: 'pending' }, token: createToken(user) })
+  } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to register driver.' }) } finally { connection.release() }
+})
 app.post('/api/auth/login', async (req, res) => {
-  const email = cleanString(req.body.email, 100).toLowerCase()
-  const password = String(req.body.password || '')
+  const email = cleanString(req.body.email, 100).toLowerCase(); const password = String(req.body.password || '')
   if (!email || !password) return res.status(400).json({ error: 'Email and password are required.' })
-  try {
-    const [rows] = await db.promise().execute('SELECT id, fullname, email, password, role FROM users WHERE email = ?', [email])
-    const row = rows[0]
-    if (!row || !(await bcrypt.compare(password, row.password))) return res.status(401).json({ error: 'Invalid email or password.' })
-    const user = publicUser(row)
-    res.json({ message: 'Login successful', user, token: createToken(user) })
-  } catch (error) { console.error(error); res.status(500).json({ error: 'Login processing failed.' }) }
+  try { const [rows] = await db.promise().execute('SELECT id, fullname, email, password, role FROM users WHERE email = ?', [email]); const row = rows[0]; if (!row || !(await bcrypt.compare(password, row.password))) return res.status(401).json({ error: 'Invalid email or password.' }); const user = publicUser(row); const driver = row.role === 'driver' ? await driverForUser(row.id) : null; res.json({ message: 'Login successful', user: { ...user, driverId: driver?.id || null, verificationStatus: driver?.verification_status || null, availabilityStatus: driver?.availability_status || null }, token: createToken(user) }) } catch (error) { console.error(error); res.status(500).json({ error: 'Login processing failed.' }) }
 })
-app.get('/api/auth/me', authRequired, async (req, res) => {
-  try {
-    const [rows] = await db.promise().execute('SELECT id, fullname, email, role FROM users WHERE id = ?', [req.user.id])
-    if (!rows.length) return res.status(401).json({ error: 'Account no longer exists.' })
-    res.json({ user: publicUser(rows[0]) })
-  } catch { res.status(500).json({ error: 'Could not verify account.' }) }
-})
+app.get('/api/auth/me', authRequired, async (req, res) => { try { const [rows] = await db.promise().execute('SELECT id, fullname, email, role FROM users WHERE id = ?', [req.user.id]); if (!rows.length) return res.status(401).json({ error: 'Account no longer exists.' }); const driver = rows[0].role === 'driver' ? await driverForUser(req.user.id) : null; res.json({ user: { ...publicUser(rows[0]), driverId: driver?.id || null, verificationStatus: driver?.verification_status || null, availabilityStatus: driver?.availability_status || null } }) } catch { res.status(500).json({ error: 'Could not verify account.' }) } })
+
+app.get('/api/vehicles', async (_req, res) => { try { const [rows] = await db.promise().query('SELECT * FROM vehicles ORDER BY id'); res.json(rows) } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to retrieve vehicles.' }) } })
+app.get('/api/drivers', authRequired, async (req, res) => { try { const [rows] = await db.promise().query(`SELECT d.*, u.fullname, u.email, v.id AS vehicle_id, v.vehicle_name, v.vehicle_type, v.price_per_hour, v.status AS vehicle_status FROM drivers d JOIN users u ON u.id = d.user_id LEFT JOIN vehicles v ON v.driver_id = d.id WHERE d.verification_status = 'approved' ORDER BY d.availability_status = 'available' DESC, d.rating_avg DESC, d.created_at`); res.json(rows.map(normalizeDriver)) } catch { res.status(500).json({ error: 'Failed to retrieve drivers.' }) } })
 
 app.post('/api/reservations', authRequired, async (req, res) => {
-  const pickup = cleanString(req.body.pickupLocation || req.body.pickup)
-  const destination = cleanString(req.body.destination)
-  const date = cleanString(req.body.reservationDate || req.body.date, 10)
-  const time = cleanString(req.body.reservationTime || req.body.time, 5)
-  const vehicleId = Number(req.body.vehicleId)
-  const passengers = Number(req.body.passengers || 1)
-  const durationHours = Number(req.body.durationHours)
-  const start = parseDateTime(date, time)
-  if (!pickup || !destination || !start || !Number.isInteger(vehicleId) || vehicleId < 1 || !Number.isInteger(passengers) || passengers < 1 || !Number.isInteger(durationHours) || durationHours < 1 || durationHours > 12) return res.status(400).json({ error: 'Enter valid trip details, vehicle, passenger count, and duration.' })
+  const user = req.user; const pickup = cleanString(req.body.pickupLocation || req.body.pickup); const destination = cleanString(req.body.destination); const date = cleanString(req.body.reservationDate || req.body.date, 10); const time = cleanString(req.body.reservationTime || req.body.time, 5); const vehicleId = integer(req.body.vehicleId); const driverId = req.body.driverId ? integer(req.body.driverId) : null; const passengers = integer(req.body.passengers || 1); const durationHours = integer(req.body.durationHours); const start = parseDateTime(date, time)
+  if (!pickup || !destination || !start || !vehicleId || vehicleId < 1 || !passengers || passengers < 1 || !durationHours || durationHours < 1 || durationHours > 12) return res.status(400).json({ error: 'Enter valid trip details, vehicle, passenger count, and duration.' })
   if (start < new Date()) return res.status(400).json({ error: 'Reservation time cannot be in the past.' })
-  const end = new Date(start.getTime() + durationHours * 60 * 60 * 1000)
-  const connection = await db.promise().getConnection()
+  const end = new Date(start.getTime() + durationHours * 60 * 60 * 1000); const connection = await db.promise().getConnection()
   try {
-    await connection.beginTransaction()
-    const [vehicles] = await connection.execute('SELECT id, vehicle_name, price_per_hour, status FROM vehicles WHERE id = ? FOR UPDATE', [vehicleId])
-    const vehicle = vehicles[0]
-    if (!vehicle) { await connection.rollback(); return res.status(404).json({ error: 'Selected vehicle was not found.' }) }
-    if (vehicle.status !== 'available') { await connection.rollback(); return res.status(409).json({ error: 'Selected vehicle is not available.' }) }
-    const [conflicts] = await connection.execute("SELECT id FROM reservations WHERE vehicle_id = ? AND status IN ('pending','confirmed') AND start_datetime < ? AND end_datetime > ? LIMIT 1", [vehicleId, sqlDateTime(end), sqlDateTime(start)])
-    if (conflicts.length) { await connection.rollback(); return res.status(409).json({ error: 'That vehicle is already reserved for the selected time.' }) }
-    const totalPrice = Number(vehicle.price_per_hour) * durationHours
-    const [result] = await connection.execute("INSERT INTO reservations (user_id, vehicle_id, pickup_location, destination, passengers, start_datetime, end_datetime, total_price, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')", [req.user.id, vehicleId, pickup, destination, passengers, sqlDateTime(start), sqlDateTime(end), totalPrice])
-    await connection.execute("INSERT INTO payments (reservation_id, amount, payment_method, payment_status) VALUES (?, ?, 'unpaid', 'pending')", [result.insertId, totalPrice])
-    await connection.commit()
-    res.status(201).json({ message: 'Reservation saved successfully.', bookingId: result.insertId, reservation: { id: result.insertId, userId: req.user.id, vehicleId, vehicleName: vehicle.vehicle_name, pickup, destination, passengers, startDatetime: sqlDateTime(start), endDatetime: sqlDateTime(end), durationHours, totalPrice, paymentStatus: 'pending', status: 'pending' } })
-  } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to save reservation.' }) }
-  finally { connection.release() }
+    await connection.beginTransaction(); const [vehicles] = await connection.execute('SELECT id, vehicle_name, price_per_hour, status FROM vehicles WHERE id = ? FOR UPDATE', [vehicleId]); const vehicle = vehicles[0]; if (!vehicle) { await connection.rollback(); return res.status(404).json({ error: 'Selected EBIKE was not found.' }) }
+    if (vehicle.status !== 'available') { await connection.rollback(); return res.status(409).json({ error: 'Selected EBIKE is not available.' }) }
+    if (driverId) { const driver = await lockDriver(connection, driverId); if (!driver || driver.verification_status !== 'approved' || driver.availability_status !== 'available' || !driver.is_online) { await connection.rollback(); return res.status(409).json({ error: 'Selected driver is not currently available.' }) } if (driver.vehicle_id && Number(driver.vehicle_id) !== vehicleId) { await connection.rollback(); return res.status(409).json({ error: 'Selected driver is assigned to a different EBIKE.' }) } if (await hasDriverConflict(connection, driverId, sqlDateTime(start), sqlDateTime(end))) { await connection.rollback(); return res.status(409).json({ error: 'That driver is already assigned during the selected time.' }) } }
+    const totalPrice = Number(vehicle.price_per_hour) * durationHours; const [result] = await connection.execute("INSERT INTO reservations (user_id, vehicle_id, driver_id, pickup_location, destination, passengers, start_datetime, end_datetime, total_price, status, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', NOW())", [user.id, vehicleId, driverId, pickup, destination, passengers, sqlDateTime(start), sqlDateTime(end), totalPrice]); const reservationId = result.insertId
+    await connection.execute("INSERT INTO payments (reservation_id, amount, payment_method, payment_status) VALUES (?, ?, 'unpaid', 'pending')", [reservationId, totalPrice]); await connection.commit()
+    res.status(201).json({ message: 'Ride request submitted successfully.', bookingId: reservationId, reservation: { id: reservationId, userId: user.id, vehicleId, driverId, vehicleName: vehicle.vehicle_name, pickup, destination, passengers, startDatetime: sqlDateTime(start), endDatetime: sqlDateTime(end), durationHours, totalPrice, paymentStatus: 'pending', status: 'requested' } })
+  } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to submit ride request.' }) } finally { connection.release() }
 })
+app.get('/api/reservations/user', authRequired, async (req, res) => { try { const [rows] = await db.promise().execute(`${rideQuery} WHERE r.user_id = ? ORDER BY r.created_at DESC`, [req.user.id]); res.json(rows.map(reservationPayload)) } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to retrieve ride history.' }) } })
+app.get('/api/reservations/user/:userId', authRequired, async (req, res) => { if (Number(req.params.userId) !== req.user.id) return res.status(403).json({ error: 'You may only access your own rides.' }); try { const [rows] = await db.promise().execute(`${rideQuery} WHERE r.user_id = ? ORDER BY r.created_at DESC`, [req.user.id]); res.json(rows.map(reservationPayload)) } catch { res.status(500).json({ error: 'Failed to retrieve ride history.' }) } })
+app.post('/api/reservations/:id/reassign', authRequired, async (req, res) => { const reservationId = integer(req.params.id); const driverId = integer(req.body.driverId); if (!reservationId || !driverId) return res.status(400).json({ error: 'A valid ride and driver are required.' }); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const [rides] = await connection.execute('SELECT * FROM reservations WHERE id = ? AND user_id = ? FOR UPDATE', [reservationId, req.user.id]); const ride = rides[0]; if (!ride || !['requested', 'rejected'].includes(ride.status)) { await connection.rollback(); return res.status(409).json({ error: 'Only requested or rejected rides can be reassigned.' }) } const driver = await lockDriver(connection, driverId); if (!driver || driver.verification_status !== 'approved' || driver.availability_status !== 'available' || !driver.is_online || (driver.vehicle_id && Number(driver.vehicle_id) !== Number(ride.vehicle_id))) { await connection.rollback(); return res.status(409).json({ error: 'Selected driver is unavailable for this EBIKE.' }) } if (await hasDriverConflict(connection, driverId, ride.start_datetime, ride.end_datetime, reservationId)) { await connection.rollback(); return res.status(409).json({ error: 'That driver is already assigned during the selected time.' }) } await connection.execute("UPDATE reservations SET driver_id = ?, status = 'requested', requested_at = NOW() WHERE id = ?", [driverId, reservationId]); await connection.commit(); res.json({ message: 'Ride sent to the selected driver.' }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to reassign ride.' }) } finally { connection.release() } })
+app.post('/api/reservations/:id/rating', authRequired, async (req, res) => { const reservationId = integer(req.params.id); const rating = integer(req.body.rating); const feedback = cleanString(req.body.feedback, 500); if (!reservationId || !rating || rating < 1 || rating > 5) return res.status(400).json({ error: 'Rating must be between 1 and 5.' }); try { const [rides] = await db.promise().execute("SELECT driver_id FROM reservations WHERE id = ? AND user_id = ? AND status = 'completed'", [reservationId, req.user.id]); const ride = rides[0]; if (!ride?.driver_id) return res.status(409).json({ error: 'Only completed assigned rides can be rated.' }); await db.promise().execute('INSERT INTO ride_ratings (reservation_id, customer_id, driver_id, rating, feedback) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE rating = VALUES(rating), feedback = VALUES(feedback)', [reservationId, req.user.id, ride.driver_id, rating, feedback]); await db.promise().execute('UPDATE drivers SET rating_avg = (SELECT AVG(rating) FROM ride_ratings WHERE driver_id = ?), total_rides = (SELECT COUNT(*) FROM reservations WHERE driver_id = ? AND status = \'completed\') WHERE id = ?', [ride.driver_id, ride.driver_id, ride.driver_id]); res.status(201).json({ message: 'Rating submitted.', rating, feedback }) } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to submit rating.' }) } })
+app.delete('/api/reservations/:id', authRequired, async (req, res) => { const reservationId = integer(req.params.id); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const [rows] = await connection.execute("SELECT id, driver_id, status FROM reservations WHERE id = ? AND user_id = ? FOR UPDATE", [reservationId, req.user.id]); const ride = rows[0]; if (!ride || !['requested', 'rejected', 'accepted', 'arriving'].includes(ride.status)) { await connection.rollback(); return res.status(404).json({ error: 'Ride not found or cannot be cancelled at this stage.' }) } await connection.execute("UPDATE reservations SET status = 'cancelled', cancelled_at = NOW(), cancellation_reason = 'Cancelled by customer' WHERE id = ?", [reservationId]); await releaseDriver(connection, ride.driver_id); await connection.commit(); res.json({ message: 'Ride cancelled successfully.' }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to cancel ride.' }) } finally { connection.release() } })
 
-const reservationQuery = "SELECT r.*, v.vehicle_name, u.fullname, u.email, p.amount AS payment_amount, p.payment_method, p.payment_status, p.payment_date FROM reservations r JOIN vehicles v ON v.id = r.vehicle_id JOIN users u ON u.id = r.user_id LEFT JOIN payments p ON p.reservation_id = r.id"
-app.get('/api/reservations/user', authRequired, async (req, res) => {
-  try { const [rows] = await db.promise().execute(`${reservationQuery} WHERE r.user_id = ? ORDER BY r.created_at DESC`, [req.user.id]); res.json(rows) }
-  catch { res.status(500).json({ error: 'Failed to retrieve user reservations.' }) }
-})
-app.get('/api/reservations/user/:userId', authRequired, async (req, res) => {
-  if (Number(req.params.userId) !== req.user.id) return res.status(403).json({ error: 'You may only access your own reservations.' })
-  try { const [rows] = await db.promise().execute(`${reservationQuery} WHERE r.user_id = ? ORDER BY r.created_at DESC`, [req.user.id]); res.json(rows) }
-  catch { res.status(500).json({ error: 'Failed to retrieve user reservations.' }) }
-})
-app.get('/api/admin/reservations', authRequired, adminRequired, async (_req, res) => {
-  try { const [rows] = await db.promise().query(`${reservationQuery} ORDER BY r.created_at DESC`); res.json(rows) }
-  catch { res.status(500).json({ error: 'Failed to retrieve reservations.' }) }
-})
-app.get('/api/admin/reports', authRequired, adminRequired, async (_req, res) => {
-  try {
-    const [summaryRows] = await db.promise().query("SELECT COUNT(r.id) AS totalReservations, SUM(r.status = 'confirmed') AS confirmedRides, SUM(r.status = 'completed') AS completedRides, SUM(r.status = 'cancelled') AS cancelledRides, COALESCE(SUM(CASE WHEN p.payment_status = 'paid' THEN p.amount ELSE 0 END), 0) AS paidRevenue, SUM(p.payment_status = 'pending') AS pendingPayments FROM reservations r LEFT JOIN payments p ON p.reservation_id = r.id")
-    const [vehicleRows] = await db.promise().query("SELECT v.vehicle_name AS vehicleName, COUNT(r.id) AS bookings, COALESCE(SUM(CASE WHEN p.payment_status = 'paid' THEN p.amount ELSE 0 END), 0) AS paidRevenue FROM vehicles v LEFT JOIN reservations r ON r.vehicle_id = v.id LEFT JOIN payments p ON p.reservation_id = r.id GROUP BY v.id, v.vehicle_name ORDER BY bookings DESC, paidRevenue DESC")
-    const summary = summaryRows[0] || {}
-    res.json({ summary: { totalReservations: Number(summary.totalReservations || 0), confirmedRides: Number(summary.confirmedRides || 0), completedRides: Number(summary.completedRides || 0), cancelledRides: Number(summary.cancelledRides || 0), paidRevenue: Number(summary.paidRevenue || 0), pendingPayments: Number(summary.pendingPayments || 0) }, vehicles: vehicleRows.map((row) => ({ vehicleName: row.vehicleName, bookings: Number(row.bookings || 0), paidRevenue: Number(row.paidRevenue || 0) })) })
-  } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to generate reports.' }) }
-})
-// Preserve the legacy all-reservations route, but require an administrator now.
-app.get('/api/reservations', authRequired, adminRequired, async (_req, res) => {
-  try { const [rows] = await db.promise().query(`${reservationQuery} ORDER BY r.created_at DESC`); res.json(rows) }
-  catch { res.status(500).json({ error: 'Failed to retrieve reservations.' }) }
-})
-app.patch('/api/admin/reservations/:id/status', authRequired, adminRequired, async (req, res) => {
-  const status = cleanString(req.body.status, 20)
-  if (!VALID_STATUSES.has(status)) return res.status(400).json({ error: 'Invalid reservation status.' })
-  try { const [result] = await db.promise().execute('UPDATE reservations SET status = ? WHERE id = ?', [status, Number(req.params.id)]); if (!result.affectedRows) return res.status(404).json({ error: 'Reservation not found.' }); res.json({ message: 'Reservation status updated.', status }) }
-  catch { res.status(500).json({ error: 'Failed to update reservation status.' }) }
-})
-app.patch('/api/admin/payments/:reservationId/status', authRequired, adminRequired, async (req, res) => {
-  const paymentStatus = cleanString(req.body.paymentStatus, 20)
-  if (!['pending', 'paid', 'failed'].includes(paymentStatus)) return res.status(400).json({ error: 'Invalid payment status.' })
-  try {
-    const [result] = await db.promise().execute('UPDATE payments SET payment_status = ?, payment_method = CASE WHEN ? = \'paid\' AND payment_method = \'unpaid\' THEN \'admin_recorded\' ELSE payment_method END WHERE reservation_id = ?', [paymentStatus, paymentStatus, Number(req.params.reservationId)])
-    if (!result.affectedRows) return res.status(404).json({ error: 'Payment record not found.' })
-    res.json({ message: 'Payment status updated.', paymentStatus })
-  } catch { res.status(500).json({ error: 'Failed to update payment status.' }) }
-})
-app.delete('/api/admin/reservations/:id', authRequired, adminRequired, async (req, res) => {
-  const reservationId = Number(req.params.id)
-  if (!Number.isInteger(reservationId) || reservationId < 1) return res.status(400).json({ error: 'Invalid reservation ID.' })
-  const connection = await db.promise().getConnection()
-  try {
-    await connection.beginTransaction()
-    const [rows] = await connection.execute("SELECT id FROM reservations WHERE id = ? AND status = 'cancelled' FOR UPDATE", [reservationId])
-    if (!rows.length) { await connection.rollback(); return res.status(404).json({ error: 'Only cancelled reservations can be removed.' }) }
-    await connection.execute('DELETE FROM payments WHERE reservation_id = ?', [reservationId])
-    await connection.execute('DELETE FROM reservations WHERE id = ?', [reservationId])
-    await connection.commit()
-    res.json({ message: 'Cancelled reservation and receipt removed.' })
-  } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to remove cancelled reservation.' }) }
-  finally { connection.release() }
-})
-app.delete('/api/reservations/:id', authRequired, async (req, res) => {
-  try { const [result] = await db.promise().execute("UPDATE reservations SET status = 'cancelled' WHERE id = ? AND user_id = ? AND status IN ('pending','confirmed')", [Number(req.params.id), req.user.id]); if (!result.affectedRows) return res.status(404).json({ error: 'Reservation not found or cannot be cancelled.' }); res.json({ message: 'Reservation cancelled successfully.' }) }
-  catch { res.status(500).json({ error: 'Failed to cancel reservation.' }) }
-})
+app.get('/api/driver/profile', authRequired, driverRequired, async (req, res) => { try { const driver = await driverForUser(req.user.id); if (!driver) return res.status(404).json({ error: 'Driver profile not found.' }); res.json(normalizeDriver(driver)) } catch { res.status(500).json({ error: 'Failed to load driver profile.' }) } })
+app.patch('/api/driver/profile', authRequired, driverRequired, async (req, res) => { const phone = cleanString(req.body.phone, 30); const profileBio = cleanString(req.body.profileBio, 500); if (!phone) return res.status(400).json({ error: 'Phone number is required.' }); try { await db.promise().execute('UPDATE drivers SET phone = ?, profile_bio = ? WHERE user_id = ?', [phone, profileBio, req.user.id]); res.json({ message: 'Driver profile updated.' }) } catch { res.status(500).json({ error: 'Failed to update driver profile.' }) } })
+app.patch('/api/driver/availability', authRequired, driverRequired, async (req, res) => { const online = Boolean(req.body.online); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const driver = await driverForUser(req.user.id, connection); if (!driver) { await connection.rollback(); return res.status(404).json({ error: 'Driver profile not found.' }) } if (driver.verification_status !== 'approved') { await connection.rollback(); return res.status(403).json({ error: 'Your driver account must be approved before going online.' }) } if (online && !driver.vehicle_id) { await connection.rollback(); return res.status(409).json({ error: 'An administrator must assign your EBIKE before you can go online.' }) } if (driver.availability_status === 'busy' && !online) { await connection.rollback(); return res.status(409).json({ error: 'Complete or cancel the active ride before going offline.' }) } await connection.execute('UPDATE drivers SET is_online = ?, availability_status = ? WHERE id = ?', [online ? 1 : 0, online ? 'available' : 'offline', driver.id]); await connection.commit(); res.json({ message: online ? 'You are now online.' : 'You are now offline.', availabilityStatus: online ? 'available' : 'offline', isOnline: online }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to update availability.' }) } finally { connection.release() } })
+app.get('/api/driver/requests', authRequired, driverRequired, async (req, res) => { try { const driver = await driverForUser(req.user.id); if (!driver) return res.status(404).json({ error: 'Driver profile not found.' }); const [rows] = await db.promise().execute(`${rideQuery} WHERE r.status = 'requested' AND (r.driver_id = ? OR (r.driver_id IS NULL AND v.driver_id = ?)) AND NOT EXISTS (SELECT 1 FROM ride_driver_rejections x WHERE x.reservation_id = r.id AND x.driver_id = ?) ORDER BY r.requested_at ASC`, [driver.id, driver.id, driver.id]); res.json(rows.map(reservationPayload)) } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to retrieve ride requests.' }) } })
+app.get('/api/driver/rides', authRequired, driverRequired, async (req, res) => { try { const driver = await driverForUser(req.user.id); if (!driver) return res.status(404).json({ error: 'Driver profile not found.' }); const [rows] = await db.promise().execute(`${rideQuery} WHERE r.driver_id = ? ORDER BY r.created_at DESC`, [driver.id]); res.json(rows.map(reservationPayload)) } catch { res.status(500).json({ error: 'Failed to retrieve driver rides.' }) } })
+app.patch('/api/driver/rides/:id/respond', authRequired, driverRequired, async (req, res) => { const reservationId = integer(req.params.id); const action = req.body.action; if (!reservationId || !['accept', 'reject'].includes(action)) return res.status(400).json({ error: 'Choose accept or reject.' }); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const driver = await driverForUser(req.user.id, connection); if (!driver) { await connection.rollback(); return res.status(404).json({ error: 'Driver profile not found.' }) } const lockedDriver = await lockDriver(connection, driver.id); const [rides] = await connection.execute('SELECT * FROM reservations WHERE id = ? FOR UPDATE', [reservationId]); const ride = rides[0]; if (!ride || ride.status !== 'requested' || (ride.driver_id && Number(ride.driver_id) !== driver.id)) { await connection.rollback(); return res.status(409).json({ error: 'This ride request is no longer available.' }) } if (action === 'reject') { await connection.execute('INSERT INTO ride_driver_rejections (reservation_id, driver_id, reason) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE reason = VALUES(reason)', [reservationId, driver.id, cleanString(req.body.reason, 255)]); if (ride.driver_id) await connection.execute("UPDATE reservations SET status = 'rejected', driver_id = NULL WHERE id = ?", [reservationId]); await connection.commit(); return res.json({ message: 'Ride request rejected.', status: 'rejected' }) } if (!lockedDriver || lockedDriver.verification_status !== 'approved' || lockedDriver.availability_status !== 'available' || !lockedDriver.is_online || (lockedDriver.vehicle_id && Number(lockedDriver.vehicle_id) !== Number(ride.vehicle_id))) { await connection.rollback(); return res.status(409).json({ error: 'You are not available for this EBIKE ride.' }) } if (await hasDriverConflict(connection, driver.id, ride.start_datetime, ride.end_datetime, reservationId)) { await connection.rollback(); return res.status(409).json({ error: 'You already have an overlapping ride.' }) } await connection.execute("UPDATE reservations SET driver_id = ?, status = 'accepted', accepted_at = NOW() WHERE id = ? AND status = 'requested'", [driver.id, reservationId]); await connection.execute("UPDATE drivers SET availability_status = 'busy' WHERE id = ?", [driver.id]); await connection.commit(); res.json({ message: 'Ride accepted.', status: 'accepted', driverId: driver.id }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to process ride request.' }) } finally { connection.release() } })
+app.patch('/api/driver/rides/:id/status', authRequired, driverRequired, async (req, res) => { const reservationId = integer(req.params.id); const nextStatus = cleanString(req.body.status, 20); const transitions = { accepted: ['arriving', 'cancelled'], arriving: ['in_progress', 'cancelled'], in_progress: ['completed', 'cancelled'] }; if (!reservationId || !RIDE_STATUSES.has(nextStatus)) return res.status(400).json({ error: 'Invalid ride status.' }); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const driver = await driverForUser(req.user.id, connection); const [rides] = await connection.execute('SELECT * FROM reservations WHERE id = ? AND driver_id = ? FOR UPDATE', [reservationId, driver?.id]); const ride = rides[0]; if (!ride || !transitions[ride.status]?.includes(nextStatus)) { await connection.rollback(); return res.status(409).json({ error: 'That status change is not allowed.' }) } const timestamp = nextStatus === 'in_progress' ? ', started_at = NOW()' : nextStatus === 'completed' ? ', completed_at = NOW()' : nextStatus === 'cancelled' ? ", cancelled_at = NOW(), cancellation_reason = 'Cancelled by driver'" : ''; await connection.execute(`UPDATE reservations SET status = ?${timestamp} WHERE id = ?`, [nextStatus, reservationId]); if (['completed', 'cancelled'].includes(nextStatus)) await releaseDriver(connection, driver.id); if (nextStatus === 'completed') await connection.execute('UPDATE drivers SET total_rides = total_rides + 1 WHERE id = ?', [driver.id]); await connection.commit(); res.json({ message: `Ride marked ${nextStatus}.`, status: nextStatus }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to update ride status.' }) } finally { connection.release() } })
 
-app.post('/api/admin/vehicles', authRequired, adminRequired, async (req, res) => {
-  const name = cleanString(req.body.vehicle_name || req.body.name, 100); const type = cleanString(req.body.vehicle_type || req.body.type, 50); const price = Number(req.body.price_per_hour ?? req.body.rate); const status = cleanString(req.body.status || 'available', 20)
-  if (!name || !type || !Number.isFinite(price) || price <= 0 || !['available', 'rented', 'maintenance'].includes(status)) return res.status(400).json({ error: 'Vehicle name, type, positive hourly price, and valid status are required.' })
-  try { const [result] = await db.promise().execute('INSERT INTO vehicles (vehicle_name, vehicle_type, price_per_hour, status) VALUES (?, ?, ?, ?)', [name, type, price, status]); res.status(201).json({ id: result.insertId, vehicle_name: name, vehicle_type: type, price_per_hour: price, status }) }
-  catch { res.status(500).json({ error: 'Failed to create vehicle.' }) }
-})
-app.put('/api/admin/vehicles/:id', authRequired, adminRequired, async (req, res) => {
-  const name = cleanString(req.body.vehicle_name || req.body.name, 100); const type = cleanString(req.body.vehicle_type || req.body.type, 50); const price = Number(req.body.price_per_hour ?? req.body.rate); const status = cleanString(req.body.status, 20)
-  if (!name || !type || !Number.isFinite(price) || price <= 0 || !['available', 'rented', 'maintenance'].includes(status)) return res.status(400).json({ error: 'Vehicle name, type, positive hourly price, and valid status are required.' })
-  try { const [result] = await db.promise().execute('UPDATE vehicles SET vehicle_name = ?, vehicle_type = ?, price_per_hour = ?, status = ? WHERE id = ?', [name, type, price, status, Number(req.params.id)]); if (!result.affectedRows) return res.status(404).json({ error: 'Vehicle not found.' }); res.json({ message: 'Vehicle updated.' }) }
-  catch { res.status(500).json({ error: 'Failed to update vehicle.' }) }
-})
+app.get('/api/admin/drivers', authRequired, adminRequired, async (_req, res) => { try { const [rows] = await db.promise().query(`SELECT d.*, u.fullname, u.email, v.id AS vehicle_id, v.vehicle_name, v.vehicle_type, v.price_per_hour, v.status AS vehicle_status FROM drivers d JOIN users u ON u.id = d.user_id LEFT JOIN vehicles v ON v.driver_id = d.id ORDER BY d.created_at DESC`); res.json(rows.map(normalizeDriver)) } catch { res.status(500).json({ error: 'Failed to retrieve drivers.' }) } })
+app.post('/api/admin/drivers', authRequired, adminRequired, async (req, res) => { const name = cleanString(req.body.name, 100); const email = cleanString(req.body.email, 100).toLowerCase(); const password = String(req.body.password || ''); const phone = cleanString(req.body.phone, 30); const licenseNumber = cleanString(req.body.licenseNumber, 100); if (name.length < 2 || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8 || !phone || !licenseNumber) return res.status(400).json({ error: 'Name, valid email, password, phone, and license number are required.' }); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const [existing] = await connection.execute('SELECT id FROM users WHERE email = ?', [email]); if (existing.length) { await connection.rollback(); return res.status(409).json({ error: 'An account with this email already exists.' }) } const [u] = await connection.execute("INSERT INTO users (fullname, email, password, role) VALUES (?, ?, ?, 'driver')", [name, email, await bcrypt.hash(password, 12)]); const [d] = await connection.execute("INSERT INTO drivers (user_id, phone, license_number, verification_status, availability_status) VALUES (?, ?, ?, 'approved', 'offline')", [u.insertId, phone, licenseNumber]); await connection.commit(); res.status(201).json({ id: d.insertId, message: 'Driver created and ready for approval/activation.' }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to create driver.' }) } finally { connection.release() } })
+app.patch('/api/admin/drivers/:id/status', authRequired, adminRequired, async (req, res) => { const driverId = integer(req.params.id); const verificationStatus = req.body.verificationStatus; const availabilityStatus = req.body.availabilityStatus; if (!driverId) return res.status(400).json({ error: 'Invalid driver ID.' }); if (verificationStatus && !['pending', 'approved', 'rejected'].includes(verificationStatus)) return res.status(400).json({ error: 'Invalid verification status.' }); if (availabilityStatus && !DRIVER_AVAILABILITY.has(availabilityStatus)) return res.status(400).json({ error: 'Invalid availability status.' }); try { const [result] = await db.promise().execute('UPDATE drivers SET verification_status = COALESCE(?, verification_status), availability_status = COALESCE(?, availability_status), is_online = CASE WHEN ? IN (\'suspended\', \'offline\', \'pending_approval\') THEN 0 ELSE is_online END WHERE id = ?', [verificationStatus || null, availabilityStatus || null, availabilityStatus || '', driverId]); if (!result.affectedRows) return res.status(404).json({ error: 'Driver not found.' }); res.json({ message: 'Driver status updated.' }) } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to update driver status.' }) } })
+app.patch('/api/admin/drivers/:id/vehicle', authRequired, adminRequired, async (req, res) => { const driverId = integer(req.params.id); const vehicleId = req.body.vehicleId ? integer(req.body.vehicleId) : null; if (!driverId) return res.status(400).json({ error: 'Invalid driver ID.' }); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); await connection.execute('UPDATE vehicles SET driver_id = NULL WHERE driver_id = ?', [driverId]); if (vehicleId) { const [vehicle] = await connection.execute('SELECT id FROM vehicles WHERE id = ? FOR UPDATE', [vehicleId]); if (!vehicle.length) { await connection.rollback(); return res.status(404).json({ error: 'EBIKE not found.' }) } await connection.execute('UPDATE vehicles SET driver_id = ? WHERE id = ?', [driverId, vehicleId]) } await connection.commit(); res.json({ message: vehicleId ? 'EBIKE assigned.' : 'EBIKE unassigned.' }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to update EBIKE assignment.' }) } finally { connection.release() } })
+app.get('/api/admin/rides', authRequired, adminRequired, async (req, res) => { try { const params = []; let where = ''; if (req.query.status && RIDE_STATUSES.has(req.query.status)) { where = ' WHERE r.status = ?'; params.push(req.query.status) } const [rows] = await db.promise().execute(`${rideQuery}${where} ORDER BY r.created_at DESC`, params); res.json(rows.map(reservationPayload)) } catch { res.status(500).json({ error: 'Failed to retrieve rides.' }) } })
+app.patch('/api/admin/rides/:id/assign', authRequired, adminRequired, async (req, res) => { const reservationId = integer(req.params.id); const driverId = integer(req.body.driverId); if (!reservationId || !driverId) return res.status(400).json({ error: 'A valid ride and driver are required.' }); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const [rides] = await connection.execute('SELECT * FROM reservations WHERE id = ? FOR UPDATE', [reservationId]); const ride = rides[0]; const driver = await lockDriver(connection, driverId); if (!ride || !['requested', 'rejected'].includes(ride.status)) { await connection.rollback(); return res.status(409).json({ error: 'Only requested or rejected rides can be assigned.' }) } if (!driver || driver.verification_status !== 'approved' || driver.availability_status !== 'available' || !driver.is_online || (driver.vehicle_id && Number(driver.vehicle_id) !== Number(ride.vehicle_id)) || await hasDriverConflict(connection, driverId, ride.start_datetime, ride.end_datetime, reservationId)) { await connection.rollback(); return res.status(409).json({ error: 'Driver is unavailable, assigned to another EBIKE, or has an overlapping ride.' }) } await connection.execute("UPDATE reservations SET driver_id = ?, status = 'requested', requested_at = NOW() WHERE id = ?", [driverId, reservationId]); await connection.commit(); res.json({ message: 'Ride assigned to driver.' }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to assign ride.' }) } finally { connection.release() } })
+app.patch('/api/admin/reservations/:id/status', authRequired, adminRequired, async (req, res) => { const status = cleanString(req.body.status, 20); if (!RIDE_STATUSES.has(status)) return res.status(400).json({ error: 'Invalid ride status.' }); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const [rows] = await connection.execute('SELECT driver_id FROM reservations WHERE id = ? FOR UPDATE', [integer(req.params.id)]); if (!rows.length) { await connection.rollback(); return res.status(404).json({ error: 'Ride not found.' }) } await connection.execute('UPDATE reservations SET status = ? WHERE id = ?', [status, integer(req.params.id)]); if (['completed', 'cancelled'].includes(status)) await releaseDriver(connection, rows[0].driver_id); await connection.commit(); res.json({ message: 'Ride status updated.', status }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to update ride status.' }) } finally { connection.release() } })
+app.patch('/api/admin/payments/:reservationId/status', authRequired, adminRequired, async (req, res) => { const status = cleanString(req.body.paymentStatus, 20); if (!['pending', 'paid', 'failed'].includes(status)) return res.status(400).json({ error: 'Invalid payment status.' }); try { const [result] = await db.promise().execute("UPDATE payments SET payment_status = ?, payment_method = CASE WHEN ? = 'paid' AND payment_method = 'unpaid' THEN 'admin_recorded' ELSE payment_method END WHERE reservation_id = ?", [status, status, integer(req.params.reservationId)]); if (!result.affectedRows) return res.status(404).json({ error: 'Payment record not found.' }); res.json({ message: 'Payment status updated.', paymentStatus: status }) } catch { res.status(500).json({ error: 'Failed to update payment status.' }) } })
+app.delete('/api/admin/reservations/:id', authRequired, adminRequired, async (req, res) => { const reservationId = integer(req.params.id); const connection = await db.promise().getConnection(); try { await connection.beginTransaction(); const [rows] = await connection.execute("SELECT id FROM reservations WHERE id = ? AND status = 'cancelled' FOR UPDATE", [reservationId]); if (!rows.length) { await connection.rollback(); return res.status(404).json({ error: 'Only cancelled rides can be removed.' }) } await connection.execute('DELETE FROM payments WHERE reservation_id = ?', [reservationId]); await connection.execute('DELETE FROM reservations WHERE id = ?', [reservationId]); await connection.commit(); res.json({ message: 'Cancelled ride and receipt removed.' }) } catch (error) { await connection.rollback(); console.error(error); res.status(500).json({ error: 'Failed to remove ride.' }) } finally { connection.release() } })
+app.get('/api/admin/reports', authRequired, adminRequired, async (_req, res) => { try { const [summaryRows] = await db.promise().query("SELECT COUNT(DISTINCT u.id) AS totalCustomers, (SELECT COUNT(*) FROM drivers) AS totalDrivers, (SELECT COUNT(*) FROM drivers WHERE availability_status = 'available') AS availableDrivers, (SELECT COUNT(*) FROM drivers WHERE availability_status = 'busy') AS busyDrivers, COUNT(r.id) AS totalRides, SUM(r.status = 'completed') AS completedRides, SUM(r.status = 'cancelled') AS cancelledRides, COALESCE(SUM(CASE WHEN p.payment_status = 'paid' THEN p.amount ELSE 0 END), 0) AS recordedRevenue FROM users u LEFT JOIN reservations r ON r.user_id = u.id LEFT JOIN payments p ON p.reservation_id = r.id WHERE u.role = 'customer'"); const [daily] = await db.promise().query("SELECT DATE(created_at) AS period, COUNT(*) AS rides, SUM(status = 'completed') AS completedRides, SUM(status = 'cancelled') AS cancelledRides, COALESCE(SUM(CASE WHEN status = 'completed' THEN total_price ELSE 0 END), 0) AS revenue FROM reservations WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 30 DAY) GROUP BY DATE(created_at) ORDER BY period DESC"); const [weekly] = await db.promise().query("SELECT YEARWEEK(created_at, 1) AS period, COUNT(*) AS rides, SUM(status = 'completed') AS completedRides, SUM(status = 'cancelled') AS cancelledRides, COALESCE(SUM(CASE WHEN status = 'completed' THEN total_price ELSE 0 END), 0) AS revenue FROM reservations WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 12 WEEK) GROUP BY YEARWEEK(created_at, 1) ORDER BY period DESC"); const [monthly] = await db.promise().query("SELECT DATE_FORMAT(created_at, '%Y-%m') AS period, COUNT(*) AS rides, SUM(status = 'completed') AS completedRides, SUM(status = 'cancelled') AS cancelledRides, COALESCE(SUM(CASE WHEN status = 'completed' THEN total_price ELSE 0 END), 0) AS revenue FROM reservations WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 12 MONTH) GROUP BY DATE_FORMAT(created_at, '%Y-%m') ORDER BY period DESC"); const formatStats = rows => rows.map(row => ({ ...row, rides: Number(row.rides), completedRides: Number(row.completedRides || 0), cancelledRides: Number(row.cancelledRides || 0), revenue: Number(row.revenue || 0) })); const summary = summaryRows[0] || {}; res.json({ summary: Object.fromEntries(Object.entries(summary).map(([key, value]) => [key, Number(value || 0)])), daily: formatStats(daily), weekly: formatStats(weekly), monthly: formatStats(monthly) }) } catch (error) { console.error(error); res.status(500).json({ error: 'Failed to generate reports.' }) } })
+
+app.post('/api/admin/vehicles', authRequired, adminRequired, async (req, res) => { const name = cleanString(req.body.vehicle_name || req.body.name, 100); const type = cleanString(req.body.vehicle_type || req.body.type, 50); const price = Number(req.body.price_per_hour ?? req.body.rate); const status = cleanString(req.body.status || 'available', 20); if (!name || !type || !Number.isFinite(price) || price <= 0 || !['available', 'rented', 'maintenance'].includes(status)) return res.status(400).json({ error: 'Vehicle name, type, positive hourly price, and valid status are required.' }); try { const [result] = await db.promise().execute('INSERT INTO vehicles (vehicle_name, vehicle_type, price_per_hour, status) VALUES (?, ?, ?, ?)', [name, type, price, status]); res.status(201).json({ id: result.insertId, vehicle_name: name, vehicle_type: type, price_per_hour: price, status }) } catch { res.status(500).json({ error: 'Failed to create vehicle.' }) } })
+app.put('/api/admin/vehicles/:id', authRequired, adminRequired, async (req, res) => { const name = cleanString(req.body.vehicle_name || req.body.name, 100); const type = cleanString(req.body.vehicle_type || req.body.type, 50); const price = Number(req.body.price_per_hour ?? req.body.rate); const status = cleanString(req.body.status, 20); if (!name || !type || !Number.isFinite(price) || price <= 0 || !['available', 'rented', 'maintenance'].includes(status)) return res.status(400).json({ error: 'Vehicle name, type, positive hourly price, and valid status are required.' }); try { const [result] = await db.promise().execute('UPDATE vehicles SET vehicle_name = ?, vehicle_type = ?, price_per_hour = ?, status = ? WHERE id = ?', [name, type, price, status, integer(req.params.id)]); if (!result.affectedRows) return res.status(404).json({ error: 'Vehicle not found.' }); res.json({ message: 'Vehicle updated.' }) } catch { res.status(500).json({ error: 'Failed to update vehicle.' }) } })
+
 app.use((_req, res) => res.status(404).json({ error: 'Route not found.' }))
+app.use((error, _req, res, _next) => { console.error(error); res.status(500).json({ error: 'Internal server error.' }) })
 
 if (require.main === module) app.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`))
 module.exports = app

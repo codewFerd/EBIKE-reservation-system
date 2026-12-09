@@ -1,3 +1,8 @@
+-- Complete EBIKE Ride-Hailing database schema for a fresh ebike_db installation.
+-- Run this one file in MySQL/MariaDB. Back up an existing database before rerunning it.
+CREATE DATABASE IF NOT EXISTS ebike_db DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+USE ebike_db;
+
 -- phpMyAdmin SQL Dump
 -- version 5.2.1
 -- https://www.phpmyadmin.net/
@@ -195,3 +200,80 @@ COMMIT;
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
 /*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;
 /*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;
+
+
+
+-- Ride-hailing extensions
+ALTER TABLE users
+  MODIFY role enum('customer','driver','admin') NOT NULL DEFAULT 'customer';
+
+CREATE TABLE IF NOT EXISTS drivers (
+  id int NOT NULL AUTO_INCREMENT,
+  user_id int NOT NULL,
+  phone varchar(30) NOT NULL DEFAULT '',
+  license_number varchar(100) NOT NULL DEFAULT '',
+  verification_status enum('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+  availability_status enum('available','busy','offline','pending_approval','suspended') NOT NULL DEFAULT 'pending_approval',
+  is_online tinyint(1) NOT NULL DEFAULT 0,
+  profile_bio varchar(500) NOT NULL DEFAULT '',
+  rating_avg decimal(3,2) NOT NULL DEFAULT 0,
+  total_rides int NOT NULL DEFAULT 0,
+  created_at timestamp NOT NULL DEFAULT current_timestamp(),
+  updated_at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (id),
+  UNIQUE KEY drivers_user_id_unique (user_id),
+  KEY drivers_availability_idx (availability_status, verification_status, is_online),
+  CONSTRAINT drivers_user_fk FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+ALTER TABLE vehicles
+  ADD COLUMN IF NOT EXISTS driver_id int NULL AFTER id,
+  ADD KEY IF NOT EXISTS vehicles_driver_idx (driver_id),
+  ADD CONSTRAINT vehicles_driver_fk FOREIGN KEY (driver_id) REFERENCES drivers (id) ON DELETE SET NULL;
+
+ALTER TABLE reservations
+  MODIFY status enum('pending','confirmed','requested','accepted','arriving','in_progress','completed','cancelled','rejected') NOT NULL DEFAULT 'requested',
+  ADD COLUMN IF NOT EXISTS driver_id int NULL AFTER vehicle_id,
+  ADD COLUMN IF NOT EXISTS requested_at datetime NULL AFTER created_at,
+  ADD COLUMN IF NOT EXISTS accepted_at datetime NULL AFTER requested_at,
+  ADD COLUMN IF NOT EXISTS started_at datetime NULL AFTER accepted_at,
+  ADD COLUMN IF NOT EXISTS completed_at datetime NULL AFTER started_at,
+  ADD COLUMN IF NOT EXISTS cancelled_at datetime NULL AFTER completed_at,
+  ADD COLUMN IF NOT EXISTS cancellation_reason varchar(255) NULL AFTER cancelled_at,
+  ADD KEY IF NOT EXISTS reservations_driver_idx (driver_id, status, start_datetime, end_datetime),
+  ADD CONSTRAINT reservations_driver_fk FOREIGN KEY (driver_id) REFERENCES drivers (id) ON DELETE SET NULL;
+
+UPDATE reservations SET status = 'requested' WHERE status = 'pending';
+UPDATE reservations SET status = 'accepted' WHERE status = 'confirmed';
+UPDATE reservations SET requested_at = created_at WHERE requested_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS ride_driver_rejections (
+  id int NOT NULL AUTO_INCREMENT,
+  reservation_id int NOT NULL,
+  driver_id int NOT NULL,
+  reason varchar(255) NOT NULL DEFAULT '',
+  created_at timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (id),
+  UNIQUE KEY ride_rejection_unique (reservation_id, driver_id),
+  CONSTRAINT rejection_reservation_fk FOREIGN KEY (reservation_id) REFERENCES reservations (id) ON DELETE CASCADE,
+  CONSTRAINT rejection_driver_fk FOREIGN KEY (driver_id) REFERENCES drivers (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+CREATE TABLE IF NOT EXISTS ride_ratings (
+  id int NOT NULL AUTO_INCREMENT,
+  reservation_id int NOT NULL,
+  customer_id int NOT NULL,
+  driver_id int NOT NULL,
+  rating tinyint NOT NULL,
+  feedback varchar(500) NOT NULL DEFAULT '',
+  created_at timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (id),
+  UNIQUE KEY ride_rating_unique (reservation_id),
+  KEY ride_rating_driver_idx (driver_id),
+  CONSTRAINT rating_reservation_fk FOREIGN KEY (reservation_id) REFERENCES reservations (id) ON DELETE CASCADE,
+  CONSTRAINT rating_customer_fk FOREIGN KEY (customer_id) REFERENCES users (id) ON DELETE CASCADE,
+  CONSTRAINT rating_driver_fk FOREIGN KEY (driver_id) REFERENCES drivers (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- Existing vehicle rows remain usable as the driver's assigned EBIKE records.
+
