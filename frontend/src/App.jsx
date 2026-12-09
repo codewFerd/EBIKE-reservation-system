@@ -1780,8 +1780,48 @@ export default function App() {
       return null;
     }
   });
+  const [sessionChecked, setSessionChecked] = useState(() => {
+    try {
+      const stored = JSON.parse(sessionStorage.getItem("ebike_user") || "null");
+      return !stored?.token;
+    } catch {
+      return true;
+    }
+  });
   const [authMode, setAuthMode] = useState(null);
   const [toastState, setToastState] = useState(null);
+  useEffect(() => {
+    let active = true;
+    let stored = null;
+    try {
+      stored = JSON.parse(sessionStorage.getItem("ebike_user") || "null");
+    } catch {
+      sessionStorage.removeItem("ebike_user");
+    }
+    if (!stored?.token) return () => {
+      active = false;
+    };
+
+    request("/auth/me", {}, stored.token)
+      .then((data) => {
+        if (!active) return;
+        const refreshed = { ...stored, ...data.user, token: stored.token };
+        setUser(refreshed);
+        sessionStorage.setItem("ebike_user", JSON.stringify(refreshed));
+      })
+      .catch(() => {
+        if (!active) return;
+        sessionStorage.removeItem("ebike_user");
+        setUser(null);
+      })
+      .finally(() => {
+        if (active) setSessionChecked(true);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
   const toast = (message, type = "success") => {
     setToastState({ message, type });
     window.setTimeout(() => setToastState(null), 3500);
@@ -1797,6 +1837,7 @@ export default function App() {
     sessionStorage.removeItem("ebike_user");
     toast("You have been signed out.");
   };
+  if (!sessionChecked) return <Loading />;
   return (
     <div className="app-shell">
       <Header

@@ -9,4 +9,10 @@ if ($phpCommand) {
     throw 'PHP was not found. Install PHP or XAMPP, then run this script again.'
 }
 
-& $phpPath -S localhost:5000 router.php
+$backendPath = Split-Path -Parent $MyInvocation.MyCommand.Path
+Push-Location $backendPath
+try {
+    & $phpPath -S 127.0.0.1:5000 router.php
+} finally {
+    Pop-Location
+}
